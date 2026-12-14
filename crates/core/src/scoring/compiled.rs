@@ -1,5 +1,5 @@
 //! Compress equal states only after resolving Combo, Fever and skill state.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use super::note_integer;
 use super::{nonnegative, NoteScorer, ScoringError, ScoringPower};
 use std::collections::BTreeMap;
@@ -125,6 +125,11 @@ impl CompiledScore {
             // SAFETY: checked CPU support; all parallel arrays have equal length.
             return unsafe { self.score_avx2(power) };
         }
+        #[cfg(target_arch = "aarch64")]
+        if bangdream_optimize_medley_solver::neon_available() {
+            // SAFETY: checked CPU support; all parallel arrays have equal length.
+            return unsafe { self.score_neon(power) };
+        }
         self.score_scalar(power)
     }
 
@@ -145,6 +150,37 @@ impl CompiledScore {
             total += u64::from(note.final_score) * u64::from(self.multiplicity[i]);
         }
         Ok(total)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn score_neon(&self, power: ScoringPower) -> Result<u64, ScoringError> {
+        use std::arch::aarch64::*;
+        let scorer = NoteScorer::new(power, self.level, self.count)?;
+        let base = vdupq_n_f32(scorer.base());
+        let mut total = 0;
+        let mut i = 0;
+        while i + 4 <= self.group_count() {
+            // Keep both binary32 rounding boundaries and the same overflow
+            // checks as scalar, even when a later multiplier is zero.
+            let judged = vmulq_f32(base, vld1q_f32(self.judgement.as_ptr().add(i)));
+            let before = vrndmq_f32(vmulq_f32(judged, vld1q_f32(self.combo.as_ptr().add(i))));
+            let combined = vmulq_f32(
+                vld1q_f32(self.fever.as_ptr().add(i)),
+                vld1q_f32(self.skill.as_ptr().add(i)),
+            );
+            let mut before_values = [0.0; 4];
+            let mut final_values = [0.0; 4];
+            vst1q_f32(before_values.as_mut_ptr(), before);
+            vst1q_f32(final_values.as_mut_ptr(), vmulq_f32(before, combined));
+            for lane in 0..4 {
+                note_integer(before_values[lane])?;
+                let value = note_integer(final_values[lane])?;
+                total += u64::from(value) * u64::from(self.multiplicity[i + lane]);
+            }
+            i += 4;
+        }
+        Ok(total + self.scalar_tail(scorer, i)?)
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

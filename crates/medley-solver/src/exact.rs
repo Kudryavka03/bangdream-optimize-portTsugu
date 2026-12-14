@@ -1,7 +1,9 @@
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::TeamMask;
 use crate::{
     avx2_available, BandScore, MedleyBandInput, MedleyBandMetrics, MedleyBandVisit,
     MedleySolverError, MedleySolverImplementation, MedleySolverInput, MedleySolverPlan,
-    MedleySolverQuality, Score, TeamMask, WideMedleyBandInput, WideMedleySolverInput,
+    MedleySolverQuality, Score, WideMedleyBandInput, WideMedleySolverInput,
 };
 
 #[path = "portable_reuse.rs"]
@@ -27,13 +29,22 @@ mod band_avx2_tests;
 #[path = "second_prune.rs"]
 mod second_prune;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "reuse_band.rs"]
 mod reuse_band;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "reuse_max.rs"]
 mod reuse_max;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const SIMD_NARROW: MedleySolverImplementation = MedleySolverImplementation::Avx2;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const SIMD_WIDE: MedleySolverImplementation = MedleySolverImplementation::Avx2Wide;
+#[cfg(target_arch = "aarch64")]
+const SIMD_NARROW: MedleySolverImplementation = MedleySolverImplementation::Neon;
+#[cfg(target_arch = "aarch64")]
+const SIMD_WIDE: MedleySolverImplementation = MedleySolverImplementation::NeonWide;
 
 pub(crate) struct ExactSearchOutcome {
     pub(crate) best_score: Score,
@@ -46,6 +57,11 @@ pub(crate) struct ExactSearchOutcome {
 pub(crate) fn profile_narrow(
     input: &MedleySolverInput,
 ) -> Result<ExactSearchOutcome, MedleySolverError> {
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() && reuse_max::enabled() {
+        // SAFETY: NEON support was checked above.
+        return Ok(unsafe { reuse_max::narrow(input) });
+    }
     if avx2_available() {
         solve_avx2_internal(input, WorkMeter::unlimited())
     } else {
@@ -61,6 +77,11 @@ pub(crate) fn profile_narrow(
 pub(crate) fn profile_wide(
     input: &WideMedleySolverInput,
 ) -> Result<ExactSearchOutcome, MedleySolverError> {
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() && reuse_max::enabled() {
+        // SAFETY: NEON support was checked above.
+        return Ok(unsafe { reuse_max::wide(input, WorkMeter::unlimited()) });
+    }
     if avx2_available() {
         solve_wide_avx2_internal(input, WorkMeter::unlimited())
     } else {
@@ -98,6 +119,43 @@ impl WorkMeter {
     }
 }
 
+pub(crate) fn solve_native(
+    input: &MedleySolverInput,
+) -> Result<MedleySolverPlan, MedleySolverError> {
+    if avx2_available() {
+        return solve_avx2(input);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() && reuse_max::enabled() {
+        let started = trace_start();
+        // SAFETY: the NEON scanner only runs after runtime feature detection.
+        let outcome = unsafe { reuse_max::narrow(input) };
+        trace_exact_outcome("neon", input.scores.len(), &outcome, started);
+        return outcome.into_plan(MedleySolverQuality::Exact);
+    }
+    solve_scalar(
+        input,
+        MedleySolverImplementation::ScalarFallbackAvx2Unavailable,
+    )
+}
+
+pub(crate) fn solve_wide_native(
+    input: &WideMedleySolverInput,
+) -> Result<MedleySolverPlan, MedleySolverError> {
+    if avx2_available() {
+        return solve_wide_avx2(input);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() && reuse_max::enabled() {
+        let started = trace_start();
+        // SAFETY: NEON is available and input validation guarantees equal mask widths.
+        let outcome = unsafe { reuse_max::wide(input, WorkMeter::unlimited()) };
+        trace_exact_outcome("neonWide", input.scores.len(), &outcome, started);
+        return outcome.into_plan(MedleySolverQuality::Exact);
+    }
+    solve_wide_scalar(input)
+}
+
 pub(crate) fn solve_avx2(input: &MedleySolverInput) -> Result<MedleySolverPlan, MedleySolverError> {
     let started = trace_start();
     let outcome = solve_avx2_internal(input, WorkMeter::unlimited())?;
@@ -128,7 +186,7 @@ fn solve_avx2_internal(
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
-        let _ = input;
+        let _ = (input, meter);
         Err(MedleySolverError::Avx2Unavailable)
     }
 }
@@ -158,14 +216,14 @@ fn solve_wide_avx2_internal(
             if reuse_max::enabled() {
                 reuse_max::wide(input, meter)
             } else {
-                solve_wide_avx2_x86(input, meter)
+                solve_wide_simd(input, meter)
             }
         })
     }
 
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
-        let _ = input;
+        let _ = (input, meter);
         Err(MedleySolverError::Avx2Unavailable)
     }
 }
@@ -431,13 +489,14 @@ fn solve_wide_scalar_internal(
     outcome(best_score, best_indices, implementation, meter.used)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn solve_wide_avx2_x86(
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
+unsafe fn solve_wide_simd(
     input: &WideMedleySolverInput,
     mut meter: WorkMeter,
 ) -> ExactSearchOutcome {
-    let implementation = MedleySolverImplementation::Avx2Wide;
+    let implementation = SIMD_WIDE;
     let Some(search) = prepare_search(&input.scores, input.current_best) else {
         return empty_outcome(input.current_best, implementation, meter.used);
     };
@@ -461,7 +520,6 @@ unsafe fn solve_wide_avx2_x86(
     let mut best_score = input.current_best;
     let mut best_indices: Option<[usize; 3]> = None;
     let mut used_words = vec![0u64; word_count];
-    let zero = _mm256_setzero_si256();
 
     for &i in &search.orders[song0] {
         let score_i = input.scores[i][song0];
@@ -493,21 +551,8 @@ unsafe fn solve_wide_avx2_x86(
                 }
 
                 meter.spend(active_word_count);
-                let mut overlap_any = zero;
-                for (word_idx, &used_word) in used_words.iter().enumerate() {
-                    if used_word == 0 {
-                        continue;
-                    }
-                    let used_vec = _mm256_set1_epi64x(used_word as i64);
-                    let mask_vec = _mm256_loadu_si256(
-                        song2_masks_by_word[word_idx].as_ptr().add(k_pos) as *const __m256i,
-                    );
-                    overlap_any =
-                        _mm256_or_si256(overlap_any, _mm256_and_si256(used_vec, mask_vec));
-                }
-
-                let disjoint = _mm256_cmpeq_epi64(overlap_any, zero);
-                let lanes = _mm256_movemask_pd(_mm256_castsi256_pd(disjoint)) as u32;
+                let lanes =
+                    reuse_band::disjoint_lanes::<true>(&used_words, &song2_masks_by_word, k_pos);
 
                 if lanes != 0 {
                     let lane = lanes.trailing_zeros() as usize;
@@ -593,6 +638,11 @@ pub(crate) fn enumerate_band(
             return Ok(unsafe { enumerate_band_avx2_x86(input, visit) });
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() {
+        // SAFETY: runtime NEON support is checked above.
+        return Ok(unsafe { enumerate_reuse_narrow(input, visit) });
+    }
 
     let masks: Vec<_> = input.team_masks.iter().map(|&mask| [mask]).collect();
     Ok(portable_reuse::enumerate(
@@ -638,6 +688,11 @@ pub(crate) fn enumerate_band_wide(
             // guarantees a common word count for all masks.
             return Ok(unsafe { enumerate_band_wide_avx2_x86(input, visit) });
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::neon_available() {
+        // SAFETY: NEON is available and input validation guarantees equal mask widths.
+        return Ok(unsafe { enumerate_reuse_wide(input, visit) });
     }
 
     Ok(portable_reuse::enumerate_wide(input, visit))
@@ -748,24 +803,20 @@ fn enumerate_band_wide_scalar(
     metrics
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 unsafe fn enumerate_reuse_narrow(
     input: &MedleyBandInput,
     visit: impl FnMut([usize; 3], BandScore) -> MedleyBandVisit,
 ) -> MedleyBandMetrics {
     let masks: Vec<_> = input.team_masks.iter().map(|&mask| [mask]).collect();
-    reuse_band::enumerate(
-        input.floor,
-        &input.scores,
-        &masks,
-        MedleySolverImplementation::Avx2,
-        visit,
-    )
+    reuse_band::enumerate(input.floor, &input.scores, &masks, SIMD_NARROW, visit)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 unsafe fn enumerate_reuse_wide(
     input: &WideMedleyBandInput,
     visit: impl FnMut([usize; 3], BandScore) -> MedleyBandVisit,
@@ -777,13 +828,7 @@ unsafe fn enumerate_reuse_wide(
                 .iter()
                 .map(|mask| std::array::from_fn(|word| mask[word]))
                 .collect();
-            reuse_band::enumerate(
-                input.floor,
-                &input.scores,
-                &masks,
-                MedleySolverImplementation::Avx2Wide,
-                visit,
-            )
+            reuse_band::enumerate(input.floor, &input.scores, &masks, SIMD_WIDE, visit)
         }};
     }
     match input.team_masks.first().map(Vec::len) {
@@ -799,7 +844,7 @@ unsafe fn enumerate_reuse_wide(
         Some(7) => run!(7),
         #[cfg(feature = "experimental-maximize-reuse")]
         Some(8) => run!(8),
-        _ => enumerate_band_wide_avx2_impl::<0>(input, visit),
+        _ => enumerate_band_wide_simd_impl::<0>(input, visit),
     }
 }
 
@@ -961,21 +1006,22 @@ unsafe fn enumerate_band_wide_avx2_x86(
 ) -> MedleyBandMetrics {
     #[cfg(feature = "experimental-avx2-second-prune")]
     match second_prune::mode() {
-        0 => return enumerate_band_wide_avx2_impl::<0>(input, visit),
-        1 => return enumerate_band_wide_avx2_impl::<1>(input, visit),
-        2 => return enumerate_band_wide_avx2_impl::<2>(input, visit),
+        0 => return enumerate_band_wide_simd_impl::<0>(input, visit),
+        1 => return enumerate_band_wide_simd_impl::<1>(input, visit),
+        2 => return enumerate_band_wide_simd_impl::<2>(input, visit),
         _ => {}
     }
     enumerate_reuse_wide(input, visit)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn enumerate_band_wide_avx2_impl<const MODE: u8>(
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
+unsafe fn enumerate_band_wide_simd_impl<const MODE: u8>(
     input: &WideMedleyBandInput,
     mut visit: impl FnMut([usize; 3], BandScore) -> MedleyBandVisit,
 ) -> MedleyBandMetrics {
-    let implementation = MedleySolverImplementation::Avx2Wide;
+    let implementation = SIMD_WIDE;
     let Some(search) = prepare_band_search(&input.scores, input.floor) else {
         return empty_band_metrics(input.floor, implementation);
     };
@@ -995,9 +1041,11 @@ unsafe fn enumerate_band_wide_avx2_impl<const MODE: u8>(
         .collect();
     let mut used_words = vec![0u64; word_count];
     let mut metrics = empty_band_metrics(input.floor, implementation);
-    let zero = _mm256_setzero_si256();
 
-    #[cfg(any(test, feature = "experimental-avx2-second-prune"))]
+    #[cfg(all(
+        not(target_arch = "aarch64"),
+        any(test, feature = "experimental-avx2-second-prune")
+    ))]
     let mut second_gate = (MODE != 0).then(|| {
         second_prune::Gate::<MODE>::new(
             second_prune::Masks::Wide(&input.team_masks),
@@ -1021,7 +1069,10 @@ unsafe fn enumerate_band_wide_avx2_impl<const MODE: u8>(
             if wide_masks_overlap(&input.team_masks[i], &input.team_masks[j]) {
                 continue;
             }
-            #[cfg(any(test, feature = "experimental-avx2-second-prune"))]
+            #[cfg(all(
+                not(target_arch = "aarch64"),
+                any(test, feature = "experimental-avx2-second-prune")
+            ))]
             if let Some(gate) = &mut second_gate {
                 if let Some(limit) = gate.rejected_prefix_limit(i, j, score_ij, metrics.final_floor)
                 {
@@ -1042,20 +1093,8 @@ unsafe fn enumerate_band_wide_avx2_impl<const MODE: u8>(
                 if score_ij.saturating_add(song2_scores[k_pos]) < metrics.final_floor {
                     break;
                 }
-                let mut overlap_any = zero;
-                for (word_idx, &used_word) in used_words.iter().enumerate() {
-                    if used_word == 0 {
-                        continue;
-                    }
-                    let used_vec = _mm256_set1_epi64x(used_word as i64);
-                    let mask_vec = _mm256_loadu_si256(
-                        song2_masks_by_word[word_idx].as_ptr().add(k_pos) as *const __m256i,
-                    );
-                    overlap_any =
-                        _mm256_or_si256(overlap_any, _mm256_and_si256(used_vec, mask_vec));
-                }
-                let disjoint = _mm256_cmpeq_epi64(overlap_any, zero);
-                let lanes = _mm256_movemask_pd(_mm256_castsi256_pd(disjoint)) as u32;
+                let lanes =
+                    reuse_band::disjoint_lanes::<true>(&used_words, &song2_masks_by_word, k_pos);
 
                 if lanes == 0
                     && score_ij.saturating_add(song2_scores[k_pos + 3]) >= metrics.final_floor
@@ -1153,6 +1192,7 @@ fn wide_mask_overlaps_pair(left: &[u64], right: &[u64], target: &[u64]) -> bool 
         .any(|((left, right), target)| (left | right) & target != 0)
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn wide_mask_overlaps_words(used_words: &[u64], target: &[u64]) -> bool {
     used_words
         .iter()
@@ -1489,9 +1529,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     fn wide_band_enumeration_matches_scalar_across_fallback_boundary() {
-        if !avx2_available() {
+        if !avx2_available() && !crate::neon_available() {
             return;
         }
         let mut state = 0x7d6b_81c9_4ea2_f305u64;
@@ -1501,7 +1541,7 @@ mod tests {
             state
         };
 
-        for words in [5, 6, 7, 8, 9, 12] {
+        for words in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12] {
             for case in 0..12 {
                 let mut team_masks = Vec::new();
                 let mut scores = Vec::new();
@@ -1539,7 +1579,7 @@ mod tests {
                     MedleyBandVisit::Continue { floor: input.floor }
                 });
                 let mut actual = std::collections::BTreeSet::new();
-                // SAFETY: runtime AVX2 support was checked above.
+                // SAFETY: runtime SIMD support was checked above.
                 let reused = unsafe {
                     enumerate_reuse_wide(&input, |indices, score| {
                         actual.insert((indices, score));
@@ -1547,6 +1587,7 @@ mod tests {
                     })
                 };
                 assert_eq!(actual, expected, "words={words}, case={case}");
+                assert_eq!(reused.implementation, SIMD_WIDE);
                 assert_eq!(reused.compatible_triples, scalar.compatible_triples);
                 assert_eq!(reused.final_floor, scalar.final_floor);
             }

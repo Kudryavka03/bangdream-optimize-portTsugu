@@ -550,8 +550,11 @@ fn format_medley_solver(implementation: MedleySolverImplementation) -> &'static 
         MedleySolverImplementation::ScalarWide => "scalarWide",
         MedleySolverImplementation::RandomBucket => "randomBucket",
         MedleySolverImplementation::RandomBucketAvx2 => "randomBucketAvx2",
+        MedleySolverImplementation::RandomBucketNeon => "randomBucketNeon",
         MedleySolverImplementation::Avx2 => "avx2",
         MedleySolverImplementation::Avx2Wide => "avx2Wide",
+        MedleySolverImplementation::Neon => "neon",
+        MedleySolverImplementation::NeonWide => "neonWide",
         MedleySolverImplementation::ScalarFallbackAvx2Unavailable => {
             "scalarFallbackAvx2Unavailable"
         }

@@ -169,10 +169,36 @@ pub(super) fn constant_base_rateup_delta(base: i32, multipliers: &[f64]) -> i32 
         // SAFETY: runtime AVX2 detection; the vector loop reads complete groups of four.
         return unsafe { constant_base_rateup_delta_avx2(base, multipliers) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if bangdream_optimize_medley_solver::neon_available() {
+        // SAFETY: NEON is available; only full groups of four are loaded.
+        return unsafe { constant_base_rateup_delta_neon(base, multipliers) };
+    }
+    constant_base_rateup_delta_scalar(base, multipliers)
+}
+
+#[inline]
+fn constant_base_rateup_delta_scalar(base: i32, multipliers: &[f64]) -> i32 {
     multipliers
         .iter()
         .map(|&multiplier| native::settle(base, multiplier as f32, 1.0) - base)
         .sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn constant_base_rateup_delta_neon(base: i32, multipliers: &[f64]) -> i32 {
+    use std::arch::aarch64::*;
+    let mut sum = vdupq_n_s32(0);
+    let mut chunks = multipliers.chunks_exact(4);
+    for chunk in &mut chunks {
+        let lo = vcvt_f32_f64(vld1q_f64(chunk.as_ptr()));
+        let hi = vcvt_f32_f64(vld1q_f64(chunk.as_ptr().add(2)));
+        // Native settlement truncates each note separately before summing.
+        let scored = vcvtq_s32_f32(vmulq_n_f32(vcombine_f32(lo, hi), base as f32));
+        sum = vaddq_s32(sum, vsubq_s32(scored, vdupq_n_s32(base)));
+    }
+    vaddvq_s32(sum) + constant_base_rateup_delta_scalar(base, chunks.remainder())
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -190,11 +216,7 @@ unsafe fn constant_base_rateup_delta_avx2(base: i32, multipliers: &[f64]) -> i32
     }
     let mut lanes = [0; 4];
     _mm_storeu_si128(lanes.as_mut_ptr().cast(), sum);
-    lanes.into_iter().sum::<i32>()
-        + multipliers[index..]
-            .iter()
-            .map(|&multiplier| native::settle(base, multiplier as f32, 1.0) - base)
-            .sum::<i32>()
+    lanes.into_iter().sum::<i32>() + constant_base_rateup_delta_scalar(base, &multipliers[index..])
 }
 
 impl IndependentSkillScoreMatrix {
@@ -490,9 +512,10 @@ mod tests {
     fn rateup_vector_matches_scalar_at_every_tail_length() {
         let mut profile = RateUpProfileScratch::default();
         for score_up in [1.0, 1.499, 1.5, 1.7] {
-            profile.prepare(score_up, 300);
+            profile.prepare(score_up, 304);
             for count in 0..300 {
-                let values = &profile.multipliers[..count];
+                let offset = (count / 4) % 4;
+                let values = &profile.multipliers[offset..offset + count];
                 for base in [0, 1, 32_767, 10_003] {
                     let expected: i32 = values
                         .iter()

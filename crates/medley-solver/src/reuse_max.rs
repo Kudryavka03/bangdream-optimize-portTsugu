@@ -1,4 +1,4 @@
-//! Maximum-score adapter for the shared second/third-team AVX2 scanner.
+//! Maximum-score adapter for the shared second/third-team SIMD scanner.
 use super::*;
 
 pub(super) fn enabled() -> bool {
@@ -29,7 +29,8 @@ fn scan_parts() -> u8 {
     3
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 unsafe fn solve<const W: usize>(
     scores: &[[Score; 3]],
     masks: &[[u64; W]],
@@ -81,29 +82,27 @@ unsafe fn solve<const W: usize>(
     )
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 pub(super) unsafe fn narrow(input: &MedleySolverInput) -> ExactSearchOutcome {
     narrow_mode(input, scan_parts())
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 unsafe fn narrow_mode(input: &MedleySolverInput, mode: u8) -> ExactSearchOutcome {
     let masks: Vec<_> = input.team_masks.iter().map(|&mask| [mask]).collect();
-    solve(
-        &input.scores,
-        &masks,
-        input.current_best,
-        MedleySolverImplementation::Avx2,
-        mode,
-    )
+    solve(&input.scores, &masks, input.current_best, SIMD_NARROW, mode)
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 pub(super) unsafe fn wide(input: &WideMedleySolverInput, meter: WorkMeter) -> ExactSearchOutcome {
     wide_mode(input, meter, scan_parts())
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 unsafe fn wide_mode(
     input: &WideMedleySolverInput,
     meter: WorkMeter,
@@ -116,13 +115,7 @@ unsafe fn wide_mode(
                 .iter()
                 .map(|mask| std::array::from_fn(|word| mask[word]))
                 .collect();
-            solve(
-                &input.scores,
-                &masks,
-                input.current_best,
-                MedleySolverImplementation::Avx2Wide,
-                mode,
-            )
+            solve(&input.scores, &masks, input.current_best, SIMD_WIDE, mode)
         }};
     }
     match input.team_masks.first().map(Vec::len) {
@@ -139,7 +132,7 @@ unsafe fn wide_mode(
         Some(7) => run!(7),
         #[cfg(feature = "experimental-maximize-reuse")]
         Some(8) => run!(8),
-        _ => solve_wide_avx2_x86(input, meter),
+        _ => solve_wide_simd(input, meter),
     }
 }
 
@@ -149,7 +142,7 @@ mod tests {
 
     #[test]
     fn shared_scan_preserves_maximum_and_original_tie_order() {
-        if !avx2_available() {
+        if !avx2_available() && !crate::neon_available() {
             return;
         }
         let mut seed = 0x632a72be14a5c31du64;
@@ -193,18 +186,14 @@ mod tests {
                         scores,
                     };
                     let scalar = solve_wide_scalar_internal(&input, WorkMeter::unlimited());
-                    // SAFETY: AVX2 support was checked above.
-                    let (before, after) = unsafe {
-                        (
-                            solve_wide_avx2_x86(&input, WorkMeter::unlimited()),
-                            wide(&input, WorkMeter::unlimited()),
-                        )
-                    };
+                    // SAFETY: the target's SIMD support was checked above.
+                    let after = unsafe { wide(&input, WorkMeter::unlimited()) };
                     assert_eq!(
                         (after.best_score, after.best_indices),
                         (scalar.best_score, scalar.best_indices),
                         "words={words}, n={n}, case={case}"
                     );
+                    let before = unsafe { solve_wide_simd(&input, WorkMeter::unlimited()) };
                     assert_eq!(
                         (after.best_score, after.best_indices),
                         (before.best_score, before.best_indices)

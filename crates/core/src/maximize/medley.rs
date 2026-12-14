@@ -23,6 +23,7 @@ pub(super) struct MedleySearchMetrics {
     item_upper_bound_count: usize,
     best_used_card_count: Option<usize>,
     best_solver_quality: Option<String>,
+    used_approximation: bool,
     exact_work: u64,
     best_auto_route: Option<String>,
 }
@@ -59,6 +60,9 @@ impl MedleySearchMetrics {
         self.solver_candidate_count += metrics.solver_candidate_count;
         self.solver_filter_ms += metrics.solver_filter_ms;
         self.solver_ms += metrics.solver_ms;
+        // An approximate search for a different item set can miss a better team,
+        // even when the winning set was itself searched exactly.
+        self.used_approximation |= metrics.solver_quality.as_deref() == Some("approximate");
         self.exact_work = self.exact_work.saturating_add(metrics.exact_work);
         self.solver_count += 1;
     }
@@ -84,7 +88,11 @@ impl MedleySearchMetrics {
             solver_candidate_count: self.solver_candidate_count,
             solver_filter_ms: self.solver_filter_ms,
             solver_ms: self.solver_ms,
-            solver_quality: self.best_solver_quality,
+            solver_quality: if self.used_approximation {
+                Some("approximate".to_owned())
+            } else {
+                self.best_solver_quality
+            },
             exact_work: self.exact_work,
             auto_route: self.best_auto_route,
             seed_ms: self.seed_ms,

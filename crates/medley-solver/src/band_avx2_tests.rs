@@ -25,9 +25,9 @@ fn compare(input: WideMedleyBandInput) {
             let mut metrics = match backend {
                 0 => enumerate_band_wide_scalar(&input, &mut visit),
                 // SAFETY: the test checks runtime AVX2 support above.
-                1 => unsafe { enumerate_band_wide_avx2_impl::<0>(&input, &mut visit) },
-                2 => unsafe { enumerate_band_wide_avx2_impl::<1>(&input, &mut visit) },
-                3 => unsafe { enumerate_band_wide_avx2_impl::<2>(&input, &mut visit) },
+                1 => unsafe { enumerate_band_wide_simd_impl::<0>(&input, &mut visit) },
+                2 => unsafe { enumerate_band_wide_simd_impl::<1>(&input, &mut visit) },
+                3 => unsafe { enumerate_band_wide_simd_impl::<2>(&input, &mut visit) },
                 4 => unsafe { enumerate_reuse_wide(&input, &mut visit) },
                 _ => {
                     let narrow = MedleyBandInput {

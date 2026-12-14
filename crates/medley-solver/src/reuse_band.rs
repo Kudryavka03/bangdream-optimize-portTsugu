@@ -2,6 +2,53 @@
 //! The second-song traversal and callbacks retain their original order.
 use super::*;
 
+// The callers only pass full groups of four in every word column. Bit 0
+// represents the first candidate so ties and callbacks stay in score order.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn disjoint_lanes<const SPARSE: bool>(
+    used: &[u64],
+    columns: &[Vec<u64>],
+    start: usize,
+) -> u32 {
+    let zero = _mm256_setzero_si256();
+    let mut overlap = zero;
+    for (&mask, column) in used.iter().zip(columns) {
+        if SPARSE && mask == 0 {
+            continue;
+        }
+        let occupied = _mm256_set1_epi64x(mask as i64);
+        let candidates = _mm256_loadu_si256(column.as_ptr().add(start).cast());
+        overlap = _mm256_or_si256(overlap, _mm256_and_si256(occupied, candidates));
+    }
+    _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(overlap, zero))) as u32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn disjoint_lanes<const SPARSE: bool>(
+    used: &[u64],
+    columns: &[Vec<u64>],
+    start: usize,
+) -> u32 {
+    use std::arch::aarch64::*;
+    let mut lo = vdupq_n_u64(0);
+    let mut hi = vdupq_n_u64(0);
+    for (&mask, column) in used.iter().zip(columns) {
+        if SPARSE && mask == 0 {
+            continue;
+        }
+        let occupied = vdupq_n_u64(mask);
+        let ptr = column.as_ptr().add(start);
+        lo = vorrq_u64(lo, vandq_u64(occupied, vld1q_u64(ptr)));
+        hi = vorrq_u64(hi, vandq_u64(occupied, vld1q_u64(ptr.add(2))));
+    }
+    let matches = vcombine_u32(vmovn_u64(vceqzq_u64(lo)), vmovn_u64(vceqzq_u64(hi)));
+    vaddvq_u32(vandq_u32(matches, vld1q_u32([1, 2, 4, 8].as_ptr())))
+}
+
 #[inline]
 fn shrink_end(scores: &[BandScore], end: &mut usize, prefix: BandScore, floor: BandScore) {
     if *end != 0 && prefix.saturating_add(scores[*end - 1]) < floor {
@@ -9,7 +56,8 @@ fn shrink_end(scores: &[BandScore], end: &mut usize, prefix: BandScore, floor: B
     }
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 pub(super) unsafe fn enumerate<const W: usize>(
     floor: BandScore,
     scores: &[[BandScore; 3]],
@@ -24,7 +72,8 @@ pub(super) unsafe fn enumerate<const W: usize>(
 }
 
 // Maximum-score search supplies its stable tie order and uses best + 1 as floor.
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 pub(super) unsafe fn enumerate_prepared<const W: usize>(
     floor: BandScore,
     scores: &[[BandScore; 3]],
@@ -38,7 +87,8 @@ pub(super) unsafe fn enumerate_prepared<const W: usize>(
 
 // Experimental switches are compile-time specializations: disabled work is not
 // merely computed and ignored. The default PT and max paths use both parts.
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "avx2"))]
 pub(super) unsafe fn enumerate_prepared_parts<
     const W: usize,
     const SECOND: bool,
@@ -83,7 +133,6 @@ pub(super) unsafe fn enumerate_prepared_parts<
     let mut second_end = second_scores.len();
     let mut positions = Vec::new();
     let mut filtered_masks: [Vec<u64>; W] = std::array::from_fn(|_| Vec::new());
-    let zero = _mm256_setzero_si256();
 
     for &i in &search.orders[song0] {
         let score_i = scores[i][song0];
@@ -107,17 +156,7 @@ pub(super) unsafe fn enumerate_prepared_parts<
             second_positions.clear();
             let mut position = 0;
             while position + 4 <= second_end {
-                let mut overlap = zero;
-                for word in 0..W {
-                    let used = _mm256_set1_epi64x(masks[i][word] as i64);
-                    let candidates = _mm256_loadu_si256(
-                        second_masks[word].as_ptr().add(position) as *const __m256i
-                    );
-                    overlap = _mm256_or_si256(overlap, _mm256_and_si256(used, candidates));
-                }
-                let mut lanes =
-                    _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(overlap, zero)))
-                        as u32;
+                let mut lanes = disjoint_lanes::<false>(&masks[i], &second_masks, position);
                 while lanes != 0 {
                     second_positions.push(position + lanes.trailing_zeros() as usize);
                     lanes &= lanes - 1;
@@ -184,31 +223,17 @@ pub(super) unsafe fn enumerate_prepared_parts<
                 third_scores.len()
             };
             let scan_masks = if REUSE { &filtered_masks } else { &third_masks };
+            let used: [u64; W] =
+                std::array::from_fn(|word| masks[j][word] | if REUSE { 0 } else { masks[i][word] });
             'third: while cursor < third_length && position_at(cursor) < end {
                 let width = (third_length - cursor).min(4);
                 let mut lanes;
                 if width == 4 {
-                    let mut overlap = zero;
-                    for word in 0..W {
-                        let used = _mm256_set1_epi64x(
-                            (masks[j][word] | if REUSE { 0 } else { masks[i][word] }) as i64,
-                        );
-                        let candidates = _mm256_loadu_si256(
-                            scan_masks[word].as_ptr().add(cursor) as *const __m256i
-                        );
-                        overlap = _mm256_or_si256(overlap, _mm256_and_si256(used, candidates));
-                    }
-                    lanes =
-                        _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(overlap, zero)))
-                            as u32;
+                    lanes = disjoint_lanes::<false>(&used, scan_masks, cursor);
                 } else {
                     lanes = 0;
                     for lane in 0..width {
-                        if (0..W).all(|word| {
-                            (masks[j][word] | if REUSE { 0 } else { masks[i][word] })
-                                & scan_masks[word][cursor + lane]
-                                == 0
-                        }) {
+                        if (0..W).all(|word| used[word] & scan_masks[word][cursor + lane] == 0) {
                             lanes |= 1 << lane;
                         }
                     }

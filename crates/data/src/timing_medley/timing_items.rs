@@ -156,7 +156,8 @@ pub(super) fn solve_all(
         "seedScore":seed_score, "catalogueSeconds":catalogue_seconds,
         "dominanceSeconds":dominance_seconds, "upperSeconds":upper_seconds,
         "sharedTimingPreparation":true,
-        "avx2Available":avx2_available(),
+        "avx2Available":bangdream_optimize_medley_solver::avx2_available(),
+        "neonAvailable":bangdream_optimize_medley_solver::neon_available(),
         "combinations":cases.iter().enumerate().map(|(i,c)| json!({
             "index":i,"items":c.selected,"dominatedBy":dominators[i],
             "upper":bounds[i],"upperIterations":bound_iterations[i],
@@ -231,17 +232,6 @@ pub(super) fn solve_all(
         return Err("all-items search failed to retain a replayed seed score".into());
     }
     Ok(output)
-}
-
-fn avx2_available() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        std::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        false
-    }
 }
 
 #[cfg(test)]

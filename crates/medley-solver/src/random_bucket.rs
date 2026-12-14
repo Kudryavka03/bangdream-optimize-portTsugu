@@ -126,7 +126,6 @@ fn solve_random_bucket_with_round_block(
     }
 
     let bucket_pairs = RandomBucketPairs::new();
-    let use_avx2 = avx2_available();
     let mut rng = SplitMix64::new(RANDOM_BUCKET_SEED);
     let round_block = round_block.max(1).min(rounds.max(1));
     let mut scratch = (0..round_block)
@@ -172,7 +171,6 @@ fn solve_random_bucket_with_round_block(
                 team_cards,
                 &mut best_score,
                 &mut best_indices,
-                use_avx2,
             );
             pair_scan_ms += elapsed_ms(phase_start);
         }
@@ -193,8 +191,10 @@ fn solve_random_bucket_with_round_block(
     Ok(MedleySolverPlan {
         score: best_score,
         indices,
-        implementation: if use_avx2 {
+        implementation: if avx2_available() {
             MedleySolverImplementation::RandomBucketAvx2
+        } else if crate::neon_available() {
+            MedleySolverImplementation::RandomBucketNeon
         } else {
             MedleySolverImplementation::RandomBucket
         },
@@ -284,29 +284,25 @@ fn update_best_from_bucket_pairs(
     team_cards: &[Vec<usize>],
     best_score: &mut Score,
     best_indices: &mut Option<[usize; 3]>,
-    use_avx2: bool,
 ) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if use_avx2 {
-            // SAFETY: runtime AVX2 support is checked by avx2_available().
-            unsafe {
-                update_best_from_bucket_pairs_avx2(
-                    pairs,
-                    best_score_by_song,
-                    best_index_by_song,
-                    best2_score,
-                    best2_index,
-                    team_cards,
-                    best_score,
-                    best_indices,
-                );
-            }
-            return;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    if avx2_available() || crate::neon_available() {
+        // SAFETY: checked the SIMD features of the current CPU.
+        unsafe {
+            update_best_from_bucket_pairs_simd(
+                pairs,
+                best_score_by_song,
+                best_index_by_song,
+                best2_score,
+                best2_index,
+                team_cards,
+                best_score,
+                best_indices,
+            );
         }
+        return;
     }
 
-    let _ = use_avx2;
     update_best_from_bucket_pairs_scalar(
         pairs,
         best_score_by_song,
@@ -348,7 +344,7 @@ fn update_best_from_bucket_pairs_scalar(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn update_best_from_bucket_pairs_avx2(
+unsafe fn update_best_from_bucket_pairs_simd(
     pairs: &RandomBucketPairs,
     best_score_by_song: &[[Score; RANDOM_BUCKET_MASK_COUNT]; 3],
     best_index_by_song: &[[usize; RANDOM_BUCKET_MASK_COUNT]; 3],
@@ -410,6 +406,67 @@ unsafe fn update_best_from_bucket_pairs_avx2(
             best_indices,
         );
         pair_idx += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn update_best_from_bucket_pairs_simd(
+    pairs: &RandomBucketPairs,
+    best_score_by_song: &[[Score; RANDOM_BUCKET_MASK_COUNT]; 3],
+    best_index_by_song: &[[usize; RANDOM_BUCKET_MASK_COUNT]; 3],
+    best2_score: &[Score; RANDOM_BUCKET_MASK_COUNT],
+    best2_index: &[usize; RANDOM_BUCKET_MASK_COUNT],
+    team_cards: &[Vec<usize>],
+    best_score: &mut Score,
+    best_indices: &mut Option<[usize; 3]>,
+) {
+    use std::arch::aarch64::*;
+    let mut i = 0;
+    while i + 4 <= pairs.len() {
+        // NEON has no indexed gather. Compare four sums together, then
+        // validate only a winning batch in original tie-breaking order.
+        let gather = |masks: &[i32], scores: &[Score]| {
+            let values: [i32; 4] = std::array::from_fn(|lane| scores[masks[i + lane] as usize]);
+            vld1q_s32(values.as_ptr())
+        };
+        let first = gather(&pairs.song0, &best_score_by_song[0]);
+        let second = gather(&pairs.song1, &best_score_by_song[1]);
+        let third = gather(&pairs.song2_available, best2_score);
+        let totals = vaddq_s32(vaddq_s32(first, second), third);
+        if vmaxvq_s32(totals) > *best_score {
+            let mut scores = [0; 4];
+            vst1q_s32(scores.as_mut_ptr(), totals);
+            for (lane, &score) in scores.iter().enumerate() {
+                try_bucket_pair_with_score(
+                    i + lane,
+                    score,
+                    pairs,
+                    best_score_by_song,
+                    best_index_by_song,
+                    best2_score,
+                    best2_index,
+                    team_cards,
+                    best_score,
+                    best_indices,
+                );
+            }
+        }
+        i += 4;
+    }
+    for index in i..pairs.len() {
+        try_bucket_pair(
+            index,
+            pairs,
+            best_score_by_song,
+            best_index_by_song,
+            best2_score,
+            best2_index,
+            team_cards,
+            best_score,
+            best_indices,
+        );
     }
 }
 
@@ -615,6 +672,51 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simd_bucket_scan_matches_scalar_with_ties_and_missing_masks() {
+        if !avx2_available() && !crate::neon_available() {
+            return;
+        }
+        let mut rng = SplitMix64::new(RANDOM_BUCKET_SEED);
+        let mut pairs = RandomBucketPairs::new();
+        let mut round = RandomBucketRound::new(90);
+        let teams: Vec<_> = (0..80).map(|i| vec![i, i + 1, i + 3]).collect();
+        for _ in 0..10 {
+            round.reset(&mut rng);
+            for (index, team) in teams.iter().enumerate() {
+                round.insert_candidate(
+                    index,
+                    team,
+                    std::array::from_fn(|_| 100 + rng.next_bounded(7) as Score),
+                );
+            }
+            round.maximize_song2_submasks();
+            let scan = |use_simd| {
+                let (mut score, mut indices) = (0, None);
+                let scan_pairs = if use_simd {
+                    update_best_from_bucket_pairs
+                } else {
+                    update_best_from_bucket_pairs_scalar
+                };
+                scan_pairs(
+                    &pairs,
+                    &round.best_score_by_song,
+                    &round.best_index_by_song,
+                    &round.best2_score,
+                    &round.best2_index,
+                    &teams,
+                    &mut score,
+                    &mut indices,
+                );
+                (score, indices)
+            };
+            assert_eq!(scan(true), scan(false));
+            pairs.song0.pop();
+            pairs.song1.pop();
+            pairs.song2_available.pop();
+        }
+    }
 
     #[test]
     fn blocked_rounds_match_one_round_at_a_time() {

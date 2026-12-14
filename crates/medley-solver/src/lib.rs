@@ -96,8 +96,11 @@ pub enum MedleySolverImplementation {
     ScalarWide,
     RandomBucket,
     RandomBucketAvx2,
+    RandomBucketNeon,
     Avx2,
     Avx2Wide,
+    Neon,
+    NeonWide,
     ScalarFallbackAvx2Unavailable,
     ScalarFallbackAvx2Unsupported,
 }
@@ -147,6 +150,17 @@ pub fn avx2_available() -> bool {
     }
 }
 
+pub fn neon_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 pub fn solve_medley(input: &MedleySolverInput) -> Result<MedleySolverPlan, MedleySolverError> {
     solve_medley_with(input, MedleySolverPreference::Auto)
 }
@@ -170,11 +184,7 @@ pub fn solve_medley_with(
                 &input.scores,
             )
         }
-        MedleySolverPreference::StrictExact if avx2_available() => exact::solve_avx2(input),
-        MedleySolverPreference::StrictExact => exact::solve_scalar(
-            input,
-            MedleySolverImplementation::ScalarFallbackAvx2Unavailable,
-        ),
+        MedleySolverPreference::StrictExact => exact::solve_native(input),
         MedleySolverPreference::Auto => solve_medley_auto(input),
         MedleySolverPreference::Avx2 => exact::solve_avx2(input),
     }
@@ -193,8 +203,7 @@ pub fn solve_medley_wide_with(
         MedleySolverPreference::RandomBucket | MedleySolverPreference::FastApproximate => {
             random_bucket::solve_random_bucket_wide(input)
         }
-        MedleySolverPreference::StrictExact if avx2_available() => exact::solve_wide_avx2(input),
-        MedleySolverPreference::StrictExact => exact::solve_wide_scalar(input),
+        MedleySolverPreference::StrictExact => exact::solve_wide_native(input),
         MedleySolverPreference::Auto => solve_medley_wide_auto(input),
     }
 }
@@ -255,15 +264,7 @@ fn solve_medley_auto(input: &MedleySolverInput) -> Result<MedleySolverPlan, Medl
             route,
         ),
         MedleySolverAutoRoute::ExactCandidateCount => {
-            let plan = if avx2_available() {
-                exact::solve_avx2(input)?
-            } else {
-                exact::solve_scalar(
-                    input,
-                    MedleySolverImplementation::ScalarFallbackAvx2Unavailable,
-                )?
-            };
-            annotate_auto_plan(plan, route)
+            annotate_auto_plan(exact::solve_native(input)?, route)
         }
     }
 }
@@ -277,12 +278,7 @@ fn solve_medley_wide_auto(
             annotate_auto_plan(random_bucket::solve_random_bucket_wide(input)?, route)
         }
         MedleySolverAutoRoute::ExactCandidateCount => {
-            let plan = if avx2_available() {
-                exact::solve_wide_avx2(input)?
-            } else {
-                exact::solve_wide_scalar(input)?
-            };
-            annotate_auto_plan(plan, route)
+            annotate_auto_plan(exact::solve_wide_native(input)?, route)
         }
     }
 }
@@ -461,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_avx2_for_u64_masks() {
+    fn auto_uses_native_solver_for_u64_masks() {
         let input = MedleySolverInput {
             current_best: 0,
             team_masks: vec![1 << 40, 0b10, 0b100],
@@ -479,6 +475,8 @@ mod tests {
         );
         if avx2_available() {
             assert_eq!(plan.implementation, MedleySolverImplementation::Avx2);
+        } else if neon_available() {
+            assert_eq!(plan.implementation, MedleySolverImplementation::Neon);
         } else {
             assert_eq!(
                 plan.implementation,
@@ -515,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_auto_uses_avx2_when_available() {
+    fn wide_auto_uses_native_solver_when_available() {
         let input = WideMedleySolverInput {
             current_best: 0,
             team_masks: vec![
@@ -533,6 +531,8 @@ mod tests {
         assert_eq!(plan.indices, [0, 1, 2]);
         if avx2_available() {
             assert_eq!(plan.implementation, MedleySolverImplementation::Avx2Wide);
+        } else if neon_available() {
+            assert_eq!(plan.implementation, MedleySolverImplementation::NeonWide);
         } else {
             assert_eq!(plan.implementation, MedleySolverImplementation::ScalarWide);
         }
@@ -604,6 +604,11 @@ mod tests {
             assert_eq!(
                 plan.implementation,
                 MedleySolverImplementation::RandomBucketAvx2
+            );
+        } else if neon_available() {
+            assert_eq!(
+                plan.implementation,
+                MedleySolverImplementation::RandomBucketNeon
             );
         } else {
             assert_eq!(

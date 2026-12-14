@@ -2112,17 +2112,8 @@ struct SkillEvent {
     skill_mod: f64,
 }
 
-fn avx2_available() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        std::is_x86_feature_detected!("avx2")
-    }
-
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        false
-    }
-}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use bangdream_optimize_medley_solver::avx2_available;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
@@ -2229,6 +2220,7 @@ mod tests {
         assert_eq!(get_combo_mod(3001, true), 1.34);
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn rateup_profile_avx2_matches_scalar_through_cap() {
         if !avx2_available() {
@@ -2244,7 +2236,6 @@ mod tests {
             .map(|(&base, &multiplier)| native::settle(base, multiplier as f32, 1.0) - base)
             .sum::<i32>();
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let avx2 =
             unsafe { base_score_multiplier_delta_sum_avx2(&base_scores, &profile.multipliers) };
 
