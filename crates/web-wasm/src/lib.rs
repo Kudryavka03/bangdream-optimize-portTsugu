@@ -175,6 +175,22 @@ pub fn pt_evaluate_from_static_data(payload_json: &str) -> Result<String, JsValu
 }
 
 pub fn calculate_payload(payload: WebCalculationPayload) -> Result<BuildResult, DataError> {
+    calculate_payload_inner(payload, None)
+}
+
+/// Emit ready-to-display checkpoints while searching ordinary medley teams.
+/// Single-song and joint hit-timing calculations produce only the final result.
+pub fn calculate_payload_with_progress(
+    payload: WebCalculationPayload,
+    progress: &mut dyn FnMut(&BuildResult),
+) -> Result<BuildResult, DataError> {
+    calculate_payload_inner(payload, Some(progress))
+}
+
+fn calculate_payload_inner(
+    payload: WebCalculationPayload,
+    progress: Option<&mut dyn FnMut(&BuildResult)>,
+) -> Result<BuildResult, DataError> {
     let event_id = payload
         .event_id
         .or(payload.player.current_event)
@@ -236,11 +252,12 @@ pub fn calculate_payload(payload: WebCalculationPayload) -> Result<BuildResult, 
         );
     }
 
-    SnapshotMaximizeInputBuilder::new(snapshot).maximize_sync(
+    SnapshotMaximizeInputBuilder::new(snapshot).maximize_sync_with_progress(
         payload.player,
         payload.server,
         Some(event_id),
         payload.options,
+        progress,
     )
 }
 
@@ -563,6 +580,58 @@ mod tests {
         assert_eq!(result.event_type, EventType::Challenge);
         assert_eq!(result.songs.len(), 1);
         assert!(result.total_score > 0);
+    }
+
+    #[test]
+    fn medley_progress_reports_displayable_improvements_without_changing_the_result() {
+        let input = || {
+            let mut p: WebCalculationPayload =
+                serde_json::from_str(include_str!("../tests/fixtures/timing-medley.json")).unwrap();
+            p.options = ItemSearchOptions::default();
+            p
+        };
+        let expected = calculate_payload(input()).unwrap();
+        let mut snapshots = Vec::new();
+        let result = calculate_payload_with_progress(input(), &mut |s| snapshots.push(s.clone()))
+            .unwrap();
+        assert_eq!(result.total_score, expected.total_score);
+        assert_eq!(result.total_stat, expected.total_stat);
+        assert_eq!(result.songs, expected.songs);
+        assert_eq!(result.items, expected.items);
+        assert_eq!(result.solver, expected.solver);
+
+        let first = snapshots.first().unwrap();
+        assert_eq!(first.solver.as_deref(), Some("seed"));
+        assert_eq!(first.metrics.as_ref().unwrap().medley.as_ref().unwrap().solver_count, 0);
+        assert_eq!(snapshots.last().unwrap().total_score, result.total_score);
+        assert!(snapshots.windows(2).all(|s| s[0].total_score < s[1].total_score));
+        for snapshot in snapshots {
+            assert!(snapshot.items.is_some());
+            assert_eq!(snapshot.skill_queue_notices, result.skill_queue_notices);
+            assert_eq!(snapshot.metrics.as_ref().unwrap().card_count, 15);
+            assert_eq!(snapshot.songs.len(), 3);
+            assert_eq!(snapshot.total_score, snapshot.songs.iter().map(|s| s.score).sum::<i32>());
+            assert!(snapshot.total_stat > 0);
+            let mut used = std::collections::BTreeSet::new();
+            for song in snapshot.songs {
+                assert!(song.stat > 0);
+                let order = song.team_order.unwrap();
+                assert_eq!(order.recommended_team_card_ids[2], song.captain_card_id);
+                for id in order.recommended_team_card_ids {
+                    assert!(used.insert(id));
+                    assert!(song.team_card_ids.contains(&id));
+                    assert!(order.skill_order_card_ids.contains(&id));
+                }
+            }
+            assert_eq!(used.len(), 15);
+        }
+    }
+
+    #[test]
+    fn medley_progress_is_silent_for_single_songs() {
+        let result = calculate_payload_with_progress(payload(), &mut |_| panic!("unexpected lineup"))
+            .unwrap();
+        assert_eq!(result.event_type, EventType::Challenge);
     }
 
     fn custom_payload() -> WebCalculationPayload {

@@ -4,7 +4,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use bangdream_optimize_core::{
-    maximize_result_for_items, BuildResult, MaximizeOptions, PlayerConfig, Server,
+    maximize::calculate_best_result_for_items_with_progress, BuildResult, MaximizeOptions,
+    PlayerConfig, Server,
 };
 
 #[derive(Debug, Clone)]
@@ -20,9 +21,20 @@ impl SnapshotMaximizeInputBuilder {
     pub fn maximize_sync(
         &self,
         player: PlayerConfig,
+        server: Server,
+        event_id: Option<u32>,
+        options: MaximizeOptions,
+    ) -> Result<BuildResult, DataError> {
+        self.maximize_sync_with_progress(player, server, event_id, options, None)
+    }
+
+    pub fn maximize_sync_with_progress(
+        &self,
+        player: PlayerConfig,
         _server: Server,
         event_id: Option<u32>,
         mut options: MaximizeOptions,
+        progress: Option<&mut dyn FnMut(&BuildResult)>,
     ) -> Result<BuildResult, DataError> {
         let context = prepare_event_context(&self.data, &player, event_id)?;
         let song_list = event_songs(&player, context.event_id)?;
@@ -32,7 +44,7 @@ impl SnapshotMaximizeInputBuilder {
             options.preferred = context.preferred.clone();
         }
 
-        maximize_result_for_items(
+        calculate_best_result_for_items_with_progress(
             context.event_id,
             context.event_type,
             song_list,
@@ -40,6 +52,7 @@ impl SnapshotMaximizeInputBuilder {
             &charts,
             &context.area_item_percent,
             options,
+            progress,
         )
         .map_err(Into::into)
     }

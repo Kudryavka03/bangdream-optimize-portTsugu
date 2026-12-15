@@ -119,6 +119,23 @@ pub fn calculate_best_result_for_items(
     area_item_percent: &AreaItemPercent,
     options: ItemSearchOptions,
 ) -> Result<BuildResult, CalculationError> {
+    calculate_best_result_for_items_with_progress(
+        event_id, event_type, song_list, cards, charts, area_item_percent, options, None,
+    )
+}
+
+/// Report complete, strictly improving medley lineups. A checkpoint is a
+/// feasible result, not a certificate that all equipment has been searched.
+pub fn calculate_best_result_for_items_with_progress(
+    event_id: u32,
+    event_type: EventType,
+    song_list: Vec<SongSelection>,
+    cards: &[PreparedCard],
+    charts: &[Chart],
+    area_item_percent: &AreaItemPercent,
+    options: ItemSearchOptions,
+    progress: Option<&mut dyn FnMut(&BuildResult)>,
+) -> Result<BuildResult, CalculationError> {
     if options.hit_timing || options.hit_timing_ranges.is_some() {
         return Err(CalculationError::TimingRequiresRawCharts);
     }
@@ -173,9 +190,41 @@ pub fn calculate_best_result_for_items(
         None
     };
 
+    let finish = |mut result: BuildResult,
+                  medley_search_metrics: Option<medley::MedleySearchMetrics>|
+     -> Result<BuildResult, CalculationError> {
+        complete_lineup(&mut result, &song_list, cards, charts, area_item_percent)?;
+        let metrics = result.metrics.get_or_insert_with(Default::default);
+        metrics.card_count = cards.len();
+        metrics.song_count = song_list.len();
+        metrics.item_combinations_before = item_combination_count;
+        metrics.item_combinations_after = item_combinations_after;
+        metrics.total_elapsed_ms = calculation_start.elapsed_ms();
+        if let Some(medley_search_metrics) = medley_search_metrics {
+            metrics.medley = Some(medley_search_metrics.into_metrics());
+        }
+        Ok(result)
+    };
+    let mut progress = progress.filter(|_| event_type == EventType::Medley);
+    let use_seed_for_search = cards.len() > 128;
+    let want_seed = use_seed_for_search || progress.is_some();
+    let mut reported_score = None;
+    let mut report = |candidate: &BuildResult, metrics: &Option<medley::MedleySearchMetrics>| {
+        let Some(callback) = progress.as_deref_mut() else { return };
+        if reported_score.is_some_and(|score| score >= candidate.total_score) {
+            return;
+        }
+        // Never let an unusable intermediate lineup replace a valid one or
+        // prevent the search from finding a better, displayable result.
+        if let Ok(snapshot) = finish(candidate.clone(), metrics.clone()) {
+            reported_score = Some(snapshot.total_score);
+            callback(&snapshot);
+        }
+    };
+
     let mut best: Option<BuildResult> = None;
     let mut last_recoverable_error = None;
-    if event_type == EventType::Medley && cards.len() > 128 {
+    if event_type == EventType::Medley && want_seed {
         let upper_bounds = medley_item_upper_bounds
             .as_ref()
             .expect("medley item bounds were prepared");
@@ -196,15 +245,21 @@ pub fn calculate_best_result_for_items(
                 area_item_percent,
                 selected_items,
                 options.team_generation,
-            )?;
+            );
             if let Some(metrics) = medley_search_metrics.as_mut() {
                 metrics.add_seed_ms(seed_start.elapsed_ms());
             }
+            // For small pools the seed is a checkpoint only. Keep the same
+            // pruning thresholds, tie breaks and errors as the original search.
+            let seed = if use_seed_for_search { seed? } else { seed.ok().flatten() };
             if let Some(seed) = seed {
                 if trace_enabled() {
                     eprintln!("medley seed incumbent: total_score={}", seed.total_score);
                 }
-                best = Some(seed);
+                report(&seed, &medley_search_metrics);
+                if use_seed_for_search {
+                    best = Some(seed);
+                }
             }
         }
     }
@@ -282,6 +337,7 @@ pub fn calculate_best_result_for_items(
                 if let Some(metrics) = medley_search_metrics.as_mut() {
                     metrics.record_best_result(&result);
                 }
+                report(&result, &medley_search_metrics);
                 best = Some(result);
             }
             Ok(_) => {}
@@ -298,12 +354,23 @@ pub fn calculate_best_result_for_items(
         }
     }
 
-    let mut result = match best {
+    let result = match best {
         Some(result) => result,
         None => {
             return Err(last_recoverable_error.unwrap_or(CalculationError::NoBuildResult));
         }
     };
+    finish(result, medley_search_metrics)
+}
+
+fn complete_lineup(
+    result: &mut BuildResult,
+    song_list: &[SongSelection],
+    cards: &[PreparedCard],
+    charts: &[Chart],
+    area_item_percent: &AreaItemPercent,
+) -> Result<(), CalculationError> {
+    let event_type = result.event_type;
     let duration = cards
         .iter()
         .map(|card| card.skill.duration)
@@ -407,16 +474,7 @@ pub fn calculate_best_result_for_items(
     } else {
         result.songs[0].stat
     };
-    let metrics = result.metrics.get_or_insert_with(Default::default);
-    metrics.card_count = cards.len();
-    metrics.song_count = song_list.len();
-    metrics.item_combinations_before = item_combination_count;
-    metrics.item_combinations_after = item_combinations_after;
-    metrics.total_elapsed_ms = calculation_start.elapsed_ms();
-    if let Some(medley_search_metrics) = medley_search_metrics {
-        metrics.medley = Some(medley_search_metrics.into_metrics());
-    }
-    Ok(result)
+    Ok(())
 }
 
 fn validate_song_inputs(
